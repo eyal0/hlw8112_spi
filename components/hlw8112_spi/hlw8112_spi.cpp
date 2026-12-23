@@ -217,8 +217,14 @@ void HLW8112SPI::setup() {
     this->mark_failed();
     return;
   }
+  // Preset CS high before switching to output so LibreTiny enters output mode
+  // directly high without a low blip, then hold high briefly so the HLW8112
+  // resets its SPI state machine (its internal 80 kOhm pull-down holds SCSN low
+  // while the MCU GPIO is high-Z during reset/bootloader).
+  this->cs_pin_->digital_write(true);
   this->cs_pin_->setup();
   this->cs_pin_->digital_write(true);
+  delayMicroseconds(10);
 
   this->energy_pref_ = global_preferences->make_preference<EnergyStore>(ENERGY_MAGIC);
   this->energy_pref_ready_ = true;
