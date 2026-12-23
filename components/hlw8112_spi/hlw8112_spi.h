@@ -66,6 +66,9 @@ class HLW8112SPI : public PollingComponent, public Parented<bk72xx_spi::BK72xxSP
   float voltage_ratio_{1.0f};
   bool channel_b_{false};
   bool ready_{false};
+  bool settling_after_reset_{false};
+  uint32_t reset_at_ms_{0};
+  uint8_t recovery_resets_{0};
 
   sensor::Sensor *voltage_sensor_{nullptr};
   sensor::Sensor *frequency_sensor_{nullptr};
@@ -110,6 +113,8 @@ class HLW8112SPI : public PollingComponent, public Parented<bk72xx_spi::BK72xxSP
     CHANNEL_SELECT_FAILED,
     COEFF_READ_FAILED,
     COEFF_ZERO,
+    COEFF_ALL_FF,
+    RESET_FAILED,
   };
   SetupError setup_error_{SetupError::NONE};
   uint8_t setup_error_reg_{0};
@@ -118,6 +123,9 @@ class HLW8112SPI : public PollingComponent, public Parented<bk72xx_spi::BK72xxSP
 
   void record_setup_error_(SetupError error, uint8_t reg = 0, uint16_t expected = 0, uint16_t actual = 0);
   const LogString *setup_error_message_() const;
+  bool init_chip_();
+  bool reset_chip_();
+  bool is_settling_();
   bool configure_chip_();
   bool load_coefficients_();
   void apply_apparent_scale_();
