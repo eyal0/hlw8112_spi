@@ -42,7 +42,13 @@ static constexpr uint8_t CMD_ENABLE_WRITE = 0xE5;
 static constexpr uint8_t CMD_DISABLE_WRITE = 0xDC;
 static constexpr uint8_t CMD_SELECT_A = 0x5A;
 static constexpr uint8_t CMD_SELECT_B = 0xA5;
+static constexpr uint8_t CMD_RESET = 0x96;
 static constexpr uint8_t CMD_PREFIX = 0xEA;
+
+static constexpr uint8_t MAX_RECOVERY_ATTEMPTS = 3;
+static constexpr uint32_t SPI_RESET_IDLE_MS = 15;
+static constexpr uint32_t POST_RESET_DELAY_MS = 15;
+static constexpr uint32_t RESET_SETTLE_MS = 1000;
 
 static constexpr uint16_t SYSCON_METER = 0x0F04;  // all ADCs on, PGA IA/IB = 16, PGA U = 1
 static constexpr uint16_t EMUCON_METER = 0x1003;  // comparator off, both energy accumulators on
@@ -102,6 +108,10 @@ const LogString *HLW8112SPI::setup_error_message_() const {
       return LOG_STR("calibration coefficient read failed");
     case SetupError::COEFF_ZERO:
       return LOG_STR("calibration coefficients read as zero");
+    case SetupError::COEFF_ALL_FF:
+      return LOG_STR("calibration coefficients read as 0xFFFF");
+    case SetupError::RESET_FAILED:
+      return LOG_STR("software reset command failed");
     case SetupError::NONE:
     default:
       return LOG_STR("initialization failed");
@@ -181,6 +191,40 @@ bool HLW8112SPI::read_register_(uint8_t address, uint32_t *value, uint8_t size) 
   return false;
 }
 
+bool HLW8112SPI::init_chip_() {
+  this->record_setup_error_(SetupError::NONE);
+  return this->configure_chip_() && this->load_coefficients_();
+}
+
+bool HLW8112SPI::reset_chip_() {
+  // Hold CS high longer than the 9.15 ms HLW8112 SPI timeout so a desynced
+  // SPI interface resets before sending the global software reset (0xEA 0x96).
+  this->cs_pin_->digital_write(true);
+  delay(SPI_RESET_IDLE_MS);
+  if (!this->command_(CMD_RESET)) {
+    ESP_LOGW(TAG, "Software reset command failed");
+    this->record_setup_error_(SetupError::RESET_FAILED);
+    return false;
+  }
+  // Datasheet §8.1: reset completes after 2 system clocks (~0.56 us); wait
+  // briefly before reconfiguring.
+  delay(POST_RESET_DELAY_MS);
+  this->settling_after_reset_ = true;
+  this->reset_at_ms_ = millis();
+  return true;
+}
+
+bool HLW8112SPI::is_settling_() {
+  if (!this->settling_after_reset_) {
+    return false;
+  }
+  if (millis() - this->reset_at_ms_ >= RESET_SETTLE_MS) {
+    this->settling_after_reset_ = false;
+    return false;
+  }
+  return true;
+}
+
 bool HLW8112SPI::configure_chip_() {
   // Turn off the channel B comparator (EMUCON.comp_off = 1) before enabling
   // ADC2 (SYSCON.ADC2ON = 1). After reset, EMUCON defaults to 0x0000 with the
@@ -228,6 +272,11 @@ bool HLW8112SPI::load_coefficients_() {
   if (rms_uc == 0 || rms_iac == 0 || rms_ibc == 0) {
     ESP_LOGE(TAG, "Coefficient registers read as zero");
     this->record_setup_error_(SetupError::COEFF_ZERO);
+    return false;
+  }
+  if (rms_uc == 0xFFFF && rms_iac == 0xFFFF && rms_ibc == 0xFFFF) {
+    ESP_LOGE(TAG, "Coefficient registers read as 0xFFFF");
+    this->record_setup_error_(SetupError::COEFF_ALL_FF);
     return false;
   }
 
@@ -279,7 +328,9 @@ bool HLW8112SPI::set_meter_channel(bool channel_b) {
     this->channel_b_ = channel_b;
     this->apply_apparent_scale_();
     ESP_LOGI(TAG, "Shared channel: %s", channel_b ? "B" : "A");
-    this->update();
+    if (!this->is_settling_()) {
+      this->update();
+    }
   }
   if (this->channel_select_ != nullptr) {
     const size_t index = channel_b ? 1 : 0;
@@ -323,7 +374,15 @@ void HLW8112SPI::setup() {
     this->mark_failed(this->setup_error_message_());
     return;
   }
-  if (!this->configure_chip_() || !this->load_coefficients_()) {
+  bool initialized = this->init_chip_();
+  for (uint8_t attempt = 1; !initialized && attempt <= MAX_RECOVERY_ATTEMPTS; attempt++) {
+    ESP_LOGW(TAG, "Initialization failed, resetting chip (attempt %u/%u)", attempt, MAX_RECOVERY_ATTEMPTS);
+    this->recovery_resets_ = attempt;
+    if (this->reset_chip_() && this->init_chip_()) {
+      initialized = true;
+    }
+  }
+  if (!initialized) {
     this->mark_failed(this->setup_error_message_());
     return;
   }
@@ -382,7 +441,7 @@ void HLW8112SPI::reset_energy_b() {
 }
 
 void HLW8112SPI::update() {
-  if (!this->ready_) {
+  if (!this->ready_ || this->is_settling_()) {
     return;
   }
 
@@ -518,13 +577,20 @@ void HLW8112SPI::dump_config() {
       case SetupError::COEFF_ZERO:
         ESP_LOGCONFIG(TAG, "  Error: calibration coefficients read as zero");
         break;
+      case SetupError::COEFF_ALL_FF:
+        ESP_LOGCONFIG(TAG, "  Error: calibration coefficients read as 0xFFFF");
+        break;
       case SetupError::CS_PIN_UNSET:
       case SetupError::SPI_BUS_NOT_READY:
+      case SetupError::RESET_FAILED:
         ESP_LOGCONFIG(TAG, "  Error: %s", LOG_STR_ARG(this->setup_error_message_()));
         break;
       case SetupError::NONE:
         break;
     }
+  }
+  if (this->recovery_resets_ > 0) {
+    ESP_LOGCONFIG(TAG, "  Recovery resets: %u", this->recovery_resets_);
   }
   LOG_SENSOR("  ", "Voltage", this->voltage_sensor_);
   LOG_SENSOR("  ", "Frequency", this->frequency_sensor_);
