@@ -115,7 +115,10 @@ bool HLW8112SPI::read_register_(uint8_t address, uint32_t *value, uint8_t size) 
 }
 
 bool HLW8112SPI::configure_chip_() {
-  if (!this->write_register16_(REG_SYSCON, SYSCON_METER) || !this->write_register16_(REG_EMUCON, EMUCON_METER) ||
+  // Turn off the channel B comparator (EMUCON.comp_off = 1) before enabling
+  // ADC2 (SYSCON.ADC2ON = 1). After reset, EMUCON defaults to 0x0000 with the
+  // comparator enabled, and triggering it latches until a full power cycle.
+  if (!this->write_register16_(REG_EMUCON, EMUCON_METER) || !this->write_register16_(REG_SYSCON, SYSCON_METER) ||
       !this->write_register16_(REG_EMUCON2, EMUCON2_METER)) {
     return false;
   }
