@@ -27,6 +27,7 @@ static constexpr uint8_t REG_ENERGY_PB = 0x29;
 static constexpr uint8_t REG_POWER_PA = 0x2C;
 static constexpr uint8_t REG_POWER_PB = 0x2D;
 static constexpr uint8_t REG_POWER_S = 0x2E;
+static constexpr uint8_t REG_RDATA = 0x44;
 static constexpr uint8_t REG_COEFF_CHECKSUM = 0x6F;
 static constexpr uint8_t REG_RMSIAC = 0x70;
 static constexpr uint8_t REG_RMSIBC = 0x71;
@@ -101,17 +102,46 @@ bool HLW8112SPI::write_register16_(uint8_t address, uint16_t value) {
 }
 
 bool HLW8112SPI::read_register_(uint8_t address, uint32_t *value, uint8_t size) {
-  uint8_t tx[5] = {static_cast<uint8_t>(address & 0x7F), 0, 0, 0, 0};
-  uint8_t rx[5] = {};
-  if (!this->transact_(tx, rx, static_cast<size_t>(size) + 1)) {
+  if (size == 0 || size > 4) {
     return false;
   }
-  uint32_t assembled = 0;
-  for (uint8_t i = 0; i < size; i++) {
-    assembled = (assembled << 8) | rx[i + 1];
+  const uint32_t all_ff = size == 4 ? 0xFFFFFFFFu : ((1u << (size * 8)) - 1u);
+  uint8_t tx[5] = {static_cast<uint8_t>(address & 0x7F), 0, 0, 0, 0};
+
+  // Per HLW8112 datasheet §11.1.4 (Rev 2.0), when the chip misses an SPI
+  // command SDO stays high and returns all 0xFF. Confirm any all-0xFF result
+  // against RDATA (0x44, left-aligned with trailing zero bytes) and retry once
+  // on mismatch so genuine signed -1 readings pass while SPI glitches do not.
+  for (uint8_t attempt = 0; attempt < 2; attempt++) {
+    uint8_t rx[5] = {};
+    if (!this->transact_(tx, rx, static_cast<size_t>(size) + 1)) {
+      return false;
+    }
+    uint32_t assembled = 0;
+    for (uint8_t i = 0; i < size; i++) {
+      assembled = (assembled << 8) | rx[i + 1];
+    }
+    if (assembled != all_ff || address == REG_RDATA) {
+      *value = assembled;
+      return true;
+    }
+
+    uint8_t rdata_tx[5] = {REG_RDATA, 0, 0, 0, 0};
+    uint8_t rdata_rx[5] = {};
+    if (!this->transact_(rdata_tx, rdata_rx, sizeof(rdata_tx))) {
+      return false;
+    }
+    const uint32_t rdata = (static_cast<uint32_t>(rdata_rx[1]) << 24) | (static_cast<uint32_t>(rdata_rx[2]) << 16) |
+                           (static_cast<uint32_t>(rdata_rx[3]) << 8) | static_cast<uint32_t>(rdata_rx[4]);
+    const uint32_t expected_rdata = assembled << ((4 - size) * 8);
+    if (rdata == expected_rdata) {
+      *value = assembled;
+      return true;
+    }
+    ESP_LOGW(TAG, "Register 0x%02X read 0x%X but RDATA=0x%08X (attempt %u/2)", address, static_cast<unsigned>(assembled),
+             static_cast<unsigned>(rdata), attempt + 1);
   }
-  *value = assembled;
-  return true;
+  return false;
 }
 
 bool HLW8112SPI::configure_chip_() {
