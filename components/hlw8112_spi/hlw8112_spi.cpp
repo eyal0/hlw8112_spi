@@ -75,6 +75,39 @@ bool HLW8112SPI::command_(uint8_t command) {
   return this->transact_(tx, nullptr, sizeof(tx));
 }
 
+void HLW8112SPI::record_setup_error_(SetupError error, uint8_t reg, uint16_t expected, uint16_t actual) {
+  if (!this->ready_) {
+    this->setup_error_ = error;
+    this->setup_error_reg_ = reg;
+    this->setup_error_expected_ = expected;
+    this->setup_error_actual_ = actual;
+  }
+}
+
+const LogString *HLW8112SPI::setup_error_message_() const {
+  switch (this->setup_error_) {
+    case SetupError::CS_PIN_UNSET:
+      return LOG_STR("CS pin is not set");
+    case SetupError::SPI_BUS_NOT_READY:
+      return LOG_STR("SPI bus is not ready");
+    case SetupError::WRITE_FAILED:
+      return LOG_STR("SPI register write failed");
+    case SetupError::READBACK_FAILED:
+      return LOG_STR("SPI register readback failed");
+    case SetupError::READBACK_MISMATCH:
+      return LOG_STR("SPI register readback mismatch");
+    case SetupError::CHANNEL_SELECT_FAILED:
+      return LOG_STR("channel select failed");
+    case SetupError::COEFF_READ_FAILED:
+      return LOG_STR("calibration coefficient read failed");
+    case SetupError::COEFF_ZERO:
+      return LOG_STR("calibration coefficients read as zero");
+    case SetupError::NONE:
+    default:
+      return LOG_STR("initialization failed");
+  }
+}
+
 bool HLW8112SPI::write_register16_(uint8_t address, uint16_t value) {
   const uint8_t tx[7] = {
       CMD_PREFIX,
@@ -87,15 +120,19 @@ bool HLW8112SPI::write_register16_(uint8_t address, uint16_t value) {
   };
   if (!this->transact_(tx, nullptr, sizeof(tx))) {
     ESP_LOGE(TAG, "Write of register 0x%02X failed", address);
+    this->record_setup_error_(SetupError::WRITE_FAILED, address, value);
     return false;
   }
   uint32_t readback = 0;
   if (!this->read_register_(address, &readback, 2)) {
+    ESP_LOGE(TAG, "Readback of register 0x%02X failed", address);
+    this->record_setup_error_(SetupError::READBACK_FAILED, address, value);
     return false;
   }
   if (readback != value) {
     ESP_LOGE(TAG, "Register 0x%02X read back 0x%04X, expected 0x%04X", address, static_cast<unsigned>(readback),
              value);
+    this->record_setup_error_(SetupError::READBACK_MISMATCH, address, value, static_cast<uint16_t>(readback));
     return false;
   }
   return true;
@@ -155,6 +192,7 @@ bool HLW8112SPI::configure_chip_() {
   const uint8_t select = this->channel_b_ ? CMD_SELECT_B : CMD_SELECT_A;
   if (!this->command_(select)) {
     ESP_LOGE(TAG, "Channel select failed");
+    this->record_setup_error_(SetupError::CHANNEL_SELECT_FAILED, select);
     return false;
   }
   return true;
@@ -171,16 +209,25 @@ bool HLW8112SPI::load_coefficients_() {
   uint32_t energy_bc = 0;
   uint32_t hfconst = 0;
   uint32_t checksum = 0;
-  if (!this->read_register_(REG_RMSIAC, &rms_iac, 2) || !this->read_register_(REG_RMSIBC, &rms_ibc, 2) ||
-      !this->read_register_(REG_RMSUC, &rms_uc, 2) || !this->read_register_(REG_POWER_PAC, &power_pac, 2) ||
-      !this->read_register_(REG_POWER_PBC, &power_pbc, 2) || !this->read_register_(REG_POWER_SC, &power_sc, 2) ||
-      !this->read_register_(REG_ENERGY_AC, &energy_ac, 2) || !this->read_register_(REG_ENERGY_BC, &energy_bc, 2) ||
-      !this->read_register_(REG_HFCONST, &hfconst, 2) || !this->read_register_(REG_COEFF_CHECKSUM, &checksum, 2)) {
-    ESP_LOGE(TAG, "Failed to read calibration coefficients");
-    return false;
+  const struct {
+    uint8_t reg;
+    uint32_t *out;
+  } reads[] = {
+      {REG_RMSIAC, &rms_iac},       {REG_RMSIBC, &rms_ibc},     {REG_RMSUC, &rms_uc},
+      {REG_POWER_PAC, &power_pac},  {REG_POWER_PBC, &power_pbc}, {REG_POWER_SC, &power_sc},
+      {REG_ENERGY_AC, &energy_ac},  {REG_ENERGY_BC, &energy_bc}, {REG_HFCONST, &hfconst},
+      {REG_COEFF_CHECKSUM, &checksum},
+  };
+  for (const auto &item : reads) {
+    if (!this->read_register_(item.reg, item.out, 2)) {
+      ESP_LOGE(TAG, "Failed to read calibration coefficient 0x%02X", item.reg);
+      this->record_setup_error_(SetupError::COEFF_READ_FAILED, item.reg);
+      return false;
+    }
   }
   if (rms_uc == 0 || rms_iac == 0 || rms_ibc == 0) {
     ESP_LOGE(TAG, "Coefficient registers read as zero");
+    this->record_setup_error_(SetupError::COEFF_ZERO);
     return false;
   }
 
@@ -245,9 +292,11 @@ bool HLW8112SPI::set_meter_channel(bool channel_b) {
 }
 
 void HLW8112SPI::setup() {
+  this->setup_error_ = SetupError::NONE;
   if (this->cs_pin_ == nullptr) {
     ESP_LOGE(TAG, "CS pin is not set");
-    this->mark_failed();
+    this->record_setup_error_(SetupError::CS_PIN_UNSET);
+    this->mark_failed(this->setup_error_message_());
     return;
   }
   // Preset CS high before switching to output so LibreTiny enters output mode
@@ -270,11 +319,12 @@ void HLW8112SPI::setup() {
 
   if (this->parent_ == nullptr || !this->parent_->is_ready()) {
     ESP_LOGE(TAG, "SPI bus is not ready");
-    this->mark_failed();
+    this->record_setup_error_(SetupError::SPI_BUS_NOT_READY);
+    this->mark_failed(this->setup_error_message_());
     return;
   }
   if (!this->configure_chip_() || !this->load_coefficients_()) {
-    this->mark_failed();
+    this->mark_failed(this->setup_error_message_());
     return;
   }
   this->ready_ = true;
@@ -447,6 +497,34 @@ void HLW8112SPI::dump_config() {
   ESP_LOGCONFIG(TAG, "  Chip clock: %" PRIu32 " Hz", this->chip_clock_);
   if (!this->ready_) {
     ESP_LOGCONFIG(TAG, "  Status: FAILED");
+    switch (this->setup_error_) {
+      case SetupError::WRITE_FAILED:
+        ESP_LOGCONFIG(TAG, "  Error: SPI write failed on reg 0x%02X (value 0x%04X)", this->setup_error_reg_,
+                      this->setup_error_expected_);
+        break;
+      case SetupError::READBACK_FAILED:
+        ESP_LOGCONFIG(TAG, "  Error: SPI readback failed on reg 0x%02X", this->setup_error_reg_);
+        break;
+      case SetupError::READBACK_MISMATCH:
+        ESP_LOGCONFIG(TAG, "  Error: reg 0x%02X read back 0x%04X, expected 0x%04X", this->setup_error_reg_,
+                      this->setup_error_actual_, this->setup_error_expected_);
+        break;
+      case SetupError::CHANNEL_SELECT_FAILED:
+        ESP_LOGCONFIG(TAG, "  Error: channel select command 0x%02X failed", this->setup_error_reg_);
+        break;
+      case SetupError::COEFF_READ_FAILED:
+        ESP_LOGCONFIG(TAG, "  Error: calibration coefficient read failed on reg 0x%02X", this->setup_error_reg_);
+        break;
+      case SetupError::COEFF_ZERO:
+        ESP_LOGCONFIG(TAG, "  Error: calibration coefficients read as zero");
+        break;
+      case SetupError::CS_PIN_UNSET:
+      case SetupError::SPI_BUS_NOT_READY:
+        ESP_LOGCONFIG(TAG, "  Error: %s", LOG_STR_ARG(this->setup_error_message_()));
+        break;
+      case SetupError::NONE:
+        break;
+    }
   }
   LOG_SENSOR("  ", "Voltage", this->voltage_sensor_);
   LOG_SENSOR("  ", "Frequency", this->frequency_sensor_);

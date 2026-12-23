@@ -100,6 +100,24 @@ class HLW8112SPI : public PollingComponent, public Parented<bk72xx_spi::BK72xxSP
   uint8_t updates_since_save_{0};
   uint8_t consecutive_failures_{0};
 
+  enum class SetupError : uint8_t {
+    NONE = 0,
+    CS_PIN_UNSET,
+    SPI_BUS_NOT_READY,
+    WRITE_FAILED,
+    READBACK_FAILED,
+    READBACK_MISMATCH,
+    CHANNEL_SELECT_FAILED,
+    COEFF_READ_FAILED,
+    COEFF_ZERO,
+  };
+  SetupError setup_error_{SetupError::NONE};
+  uint8_t setup_error_reg_{0};
+  uint16_t setup_error_expected_{0};
+  uint16_t setup_error_actual_{0};
+
+  void record_setup_error_(SetupError error, uint8_t reg = 0, uint16_t expected = 0, uint16_t actual = 0);
+  const LogString *setup_error_message_() const;
   bool configure_chip_();
   bool load_coefficients_();
   void apply_apparent_scale_();
